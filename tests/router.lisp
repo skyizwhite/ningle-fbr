@@ -333,3 +333,217 @@
                    'missing-route-directory))
       (ok (ningle:route app "/hello"))
       (ok (custom-not-found-p app)))))
+
+
+(defun call-with-load-system (function thunk)
+  (let ((original (fdefinition 'ningle-fbr/router::load-system)))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'ningle-fbr/router::load-system) function)
+           (funcall thunk))
+      (setf (fdefinition 'ningle-fbr/router::load-system) original))))
+
+(deftest shared-session-test
+  (testing "all route files are loaded in one ASDF session"
+    (let ((sessions '())
+          (asdf::*asdf-session* nil))
+      (call-with-load-system
+       (lambda (system)
+         (push asdf::*asdf-session* sessions)
+         (asdf:load-system system))
+       (lambda ()
+         (list-routes :system :ningle-fbr-test :dir "routes")))
+      (ok (< 1 (length sessions)))
+      (ok (first sessions))
+      (ok (every (lambda (session) (eq session (first sessions)))
+                 sessions)))))
+
+(defvar *load-count* 0)
+
+(defparameter *late-library-dir*
+  (uiop:subpathname (uiop:temporary-directory) "ningle-fbr-late-library/"))
+
+(defun write-late-library ()
+  (ensure-directories-exist *late-library-dir*)
+  (with-open-file (s (merge-pathnames "ningle-fbr-late-library.asd"
+                                      *late-library-dir*)
+                     :direction :output
+                     :if-exists :supersede)
+    (format s "(defsystem \"ningle-fbr-late-library\"~%  ~
+                 :components ((:file \"package\")))~%"))
+  (with-open-file (s (merge-pathnames "package.lisp" *late-library-dir*)
+                     :direction :output
+                     :if-exists :supersede)
+    (format s "(defpackage #:ningle-fbr-late-library (:use #:cl))~%~
+               (incf ningle-fbr-test/router::*load-count*)~%")))
+
+(defun write-late-library-route ()
+  (ensure-directories-exist *reload-routes-dir*)
+  (with-open-file (s (merge-pathnames "late.lisp" *reload-routes-dir*)
+                     :direction :output
+                     :if-exists :supersede)
+    (format s "(defpackage #:ningle-fbr-test/reload-routes/late~%  ~
+                 (:use #:cl)~%  ~
+                 (:import-from #:ningle-fbr-late-library)~%  ~
+                 (:export #:@get))~%~
+               (in-package #:ningle-fbr-test/reload-routes/late)~%~%~
+               (defun @get (params)~%  (declare (ignore params))~%  \"ok\")~%")))
+
+(deftest missing-library-test
+  (let ((asdf:*central-registry* asdf:*central-registry*)
+        (asdf::*asdf-session* nil)
+        (calls 0))
+    (unwind-protect
+         (progn
+           (write-late-library-route)
+           (testing "a library that cannot be found signals the error of ASDF"
+             (call-with-load-system
+              (lambda (system)
+                (incf calls)
+                (asdf:load-system system))
+              (lambda ()
+                (ok (signals (list-routes :system :ningle-fbr-test
+                                          :dir "reload-routes")
+                             'asdf:missing-component))))
+             (ok (= calls 2)))
+           (testing "a library installed after ASDF did not find it is loaded"
+             (write-late-library)
+             (call-with-load-system
+              (lambda (system)
+                (asdf:find-system "ningle-fbr-late-library" nil)
+                (pushnew *late-library-dir* asdf:*central-registry*
+                         :test #'equal)
+                (asdf:load-system "ningle-fbr-late-library")
+                (asdf:load-system system))
+              (lambda ()
+                (ningle-fbr/router::call-with-asdf-session
+                 (lambda ()
+                   (setf *load-count* 0)
+                   (asdf:find-system "ningle-fbr-no-such-library" nil)
+                   (loop repeat 2
+                         do (ok (equal (mapcar (lambda (route) (getf route :uri))
+                                               (list-routes
+                                                :system :ningle-fbr-test
+                                                :dir "reload-routes"))
+                                       '("/late"))))
+                   (ok (= *load-count* 1))))))))
+      (asdf:clear-system "ningle-fbr-late-library")
+      (asdf:clear-system "ningle-fbr-test/reload-routes/late")
+      (uiop:delete-directory-tree *reload-routes-dir*
+                                  :validate t :if-does-not-exist :ignore)
+      (uiop:delete-directory-tree *late-library-dir*
+                                  :validate t :if-does-not-exist :ignore))))
+
+(deftest quicklisp-try-again-test
+  (if (find-package '#:quicklisp-client)
+      (let ((asdf:*central-registry* asdf:*central-registry*)
+            (asdf::*asdf-session* nil)
+            (errors 0))
+        (unwind-protect
+             (progn
+               (write-late-library-route)
+               (testing "a library added before trying again is loaded"
+                 (ok (equal (mapcar (lambda (route) (getf route :uri))
+                                    (block routes
+                                      (handler-bind
+                                          ((error
+                                             (lambda (condition)
+                                               (when (< 1 (incf errors))
+                                                 (return-from routes nil))
+                                               (write-late-library)
+                                               (push *late-library-dir*
+                                                     asdf:*central-registry*)
+                                               (continue condition))))
+                                        (list-routes :system :ningle-fbr-test
+                                                     :dir "reload-routes"))))
+                            '("/late")))
+                 (ok (= errors 1))))
+          (asdf:clear-system "ningle-fbr-late-library")
+          (asdf:clear-system "ningle-fbr-test/reload-routes/late")
+          (uiop:delete-directory-tree *reload-routes-dir*
+                                      :validate t :if-does-not-exist :ignore)
+          (uiop:delete-directory-tree *late-library-dir*
+                                      :validate t :if-does-not-exist :ignore)))
+      (skip "Quicklisp is not loaded")))
+
+(deftest broken-route-test
+  (ensure-directories-exist *reload-routes-dir*)
+  (unwind-protect
+       (let ((asdf::*asdf-session* nil))
+         (setf *load-count* 0)
+         (with-open-file (s (merge-pathnames "broken.lisp" *reload-routes-dir*)
+                            :direction :output
+                            :if-exists :supersede)
+           (format s "(defpackage #:ningle-fbr-test/reload-routes/broken~%  ~
+                        (:use #:cl)~%  (:export #:@get))~%~
+                      (in-package #:ningle-fbr-test/reload-routes/broken)~%~
+                      (incf ningle-fbr-test/router::*load-count*)~%~
+                      (error \"broken route\")~%"))
+         (flet ((load-error ()
+                  (handler-case
+                      (progn
+                        (list-routes :system :ningle-fbr-test
+                                     :dir "reload-routes")
+                        "")
+                    (error (condition)
+                      (princ-to-string condition)))))
+           (testing "a broken route file is loaded once and signals its own error"
+             (ok (search "broken route" (load-error)))
+             (ok (= *load-count* 1)))
+           (testing "a system the app did not find before does not matter"
+             (setf *load-count* 0)
+             (ningle-fbr/router::call-with-asdf-session
+              (lambda ()
+                (asdf:load-system "ningle-fbr")
+                (asdf:find-system "ningle-fbr-no-such-library" nil)
+                (ok (search "broken route" (load-error)))))
+             (ok (= *load-count* 1)))))
+    (asdf:clear-system "ningle-fbr-test/reload-routes/broken")
+    (uiop:delete-directory-tree *reload-routes-dir* :validate t)))
+
+(defparameter *circular-app-dir*
+  (uiop:subpathname (uiop:temporary-directory) "ningle-fbr-circular/"))
+
+(defun write-circular-app ()
+  (ensure-directories-exist (uiop:subpathname *circular-app-dir* "routes/"))
+  (flet ((write-file (name control)
+           (with-open-file (s (uiop:subpathname *circular-app-dir* name)
+                              :direction :output
+                              :if-exists :supersede)
+             (format s control))))
+    (write-file "ningle-fbr-circular.asd"
+                "(defsystem \"ningle-fbr-circular\"~%  ~
+                   :class :package-inferred-system~%  ~
+                   :depends-on (\"ningle-fbr-circular/app\"))~%")
+    (write-file "app.lisp"
+                "(defpackage #:ningle-fbr-circular/app (:use #:cl))~%~
+                 (in-package #:ningle-fbr-circular/app)~%~
+                 (when (< 3 (incf ningle-fbr-test/router::*load-count*))~%  ~
+                   (error \"The app is loaded again and again\"))~%~
+                 (asdf:find-system \"ningle-fbr-no-such-library\" nil)~%~
+                 (ningle-fbr/router:list-routes :system :ningle-fbr-circular~%~
+                                                :dir \"routes\")~%")
+    (write-file "routes/index.lisp"
+                "(defpackage #:ningle-fbr-circular/routes/index~%  ~
+                   (:use #:cl)~%  ~
+                   (:import-from #:ningle-fbr-circular/app)~%  ~
+                   (:export #:@get))~%")))
+
+(deftest circular-dependency-test
+  (let ((asdf:*central-registry* (cons *circular-app-dir*
+                                       asdf:*central-registry*))
+        (asdf::*asdf-session* nil))
+    (unwind-protect
+         (progn
+           (setf *load-count* 0)
+           (write-circular-app)
+           (testing "a route file that depends on the app being loaded signals"
+             (ok (signals (asdf:load-system "ningle-fbr-circular")
+                          'asdf:circular-dependency))
+             (ok (= *load-count* 1))))
+      (dolist (name '("ningle-fbr-circular/routes/index"
+                      "ningle-fbr-circular/app"
+                      "ningle-fbr-circular"))
+        (asdf:clear-system name))
+      (uiop:delete-directory-tree *circular-app-dir*
+                                  :validate t :if-does-not-exist :ignore))))

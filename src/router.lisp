@@ -226,16 +226,76 @@
                     :package pkg :uri uri :handler handler)
         collect (cons method handler)))
 
+(defun find-asdf-session-symbol (name)
+  (uiop:find-symbol* name '#:asdf/session nil))
+
+(defun call-with-asdf-session (thunk)
+  (let ((call-with-session (find-asdf-session-symbol '#:call-with-asdf-session)))
+    (if call-with-session
+        (funcall call-with-session thunk)
+        (funcall thunk))))
+
+(defun call-outside-asdf-session (thunk)
+  (let ((session (find-asdf-session-symbol '#:*asdf-session*)))
+    (progv (and session (list session)) '(nil)
+      (funcall thunk))))
+
+(defun asdf-session-cache ()
+  (let ((session (find-asdf-session-symbol '#:*asdf-session*))
+        (session-cache (find-asdf-session-symbol '#:session-cache)))
+    (when (and session session-cache (symbol-value session))
+      (funcall session-cache (symbol-value session)))))
+
+(defun missed-system-entry-p (key values)
+  (and (consp key)
+       (eq (first key) 'asdf:find-system)
+       (null (first values))))
+
+(defun forget-missed-systems ()
+  (let ((cache (asdf-session-cache)))
+    (when cache
+      (maphash (lambda (key values)
+                 (when (missed-system-entry-p key values)
+                   (remhash key cache)))
+               cache))))
+
+(defun missed-systems-p ()
+  (let ((cache (asdf-session-cache)))
+    (and cache
+         (loop for key being the hash-keys of cache using (hash-value values)
+               thereis (missed-system-entry-p key values)))))
+
+(defun load-systems-until-stale (systems)
+  (loop for rest on systems
+        do (forget-missed-systems)
+           (handler-bind
+               ((error (lambda (condition)
+                         (when (and (not (typep condition
+                                                'asdf:circular-dependency))
+                                    (missed-systems-p))
+                           (return rest)))))
+             (load-system (first rest)))))
+
+(defun load-route-systems (systems)
+  (let ((rest (call-with-asdf-session
+               (lambda () (load-systems-until-stale systems)))))
+    (when rest
+      (call-outside-asdf-session
+       (lambda ()
+         (load-system (first rest))
+         (load-route-systems (rest rest)))))))
+
 (defun list-routes (&key system dir)
   "Return a plist for every route file under DIR (relative to ASDF SYSTEM's
 source root). Each plist has :PATH, :URI, :PACKAGE, :KIND (:STATIC, :DYNAMIC,
 :CATCH-ALL, or :NOT-FOUND), and :METHODS (the exported HTTP method keywords)."
   (let ((paths (discover-route-paths system dir)))
     (check-route-conflicts paths)
+    (load-route-systems (mapcar (lambda (path) (path->package path system dir))
+                                paths))
     (loop for path in paths
           for uri = (path->uri path)
           for pkg = (path->package path system dir)
-          do (load-system pkg)
           collect (list :path path
                         :uri uri
                         :package pkg
