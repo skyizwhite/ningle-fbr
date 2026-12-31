@@ -19,6 +19,8 @@
            #:route-definition-error
            #:route-conflict-error
            #:route-conflict-error-conflicts
+           #:missing-route-directory
+           #:missing-route-directory-pathname
            #:missing-not-found-handler
            #:missing-not-found-handler-package
            #:missing-method-handlers
@@ -55,13 +57,15 @@
           (t (string< a b)))))
 
 (defun discover-route-paths (system dir)
-  (let* ((dir-pathname
-           (merge-pathnames (concatenate 'string dir "/")
-                            (asdf:component-pathname (asdf:find-system system))))
-         (paths (mapcar (lambda (pathname)
-                          (pathname->path pathname dir-pathname))
-                        (directory (merge-pathnames "**/*.lisp" dir-pathname)))))
-    (sort paths #'path-precedence<)))
+  (let ((dir-pathname
+          (merge-pathnames (concatenate 'string dir "/")
+                           (asdf:component-pathname (asdf:find-system system)))))
+    (unless (uiop:directory-exists-p dir-pathname)
+      (error 'missing-route-directory :pathname dir-pathname))
+    (sort (mapcar (lambda (pathname)
+                    (pathname->path pathname dir-pathname))
+                  (directory (merge-pathnames "**/*.lisp" dir-pathname)))
+          #'path-precedence<)))
 
 (defun strip-index-segment (path)
   (if (string= path "/index")
@@ -107,6 +111,16 @@
 
 (define-condition route-definition-error (error) ()
   (:documentation "Base condition for route loading and installation problems."))
+
+(define-condition missing-route-directory (route-definition-error)
+  ((pathname :initarg :pathname
+             :reader missing-route-directory-pathname))
+  (:report
+   (lambda (condition stream)
+     (format stream
+             "ningle-fbr: the route directory ~A does not exist."
+             (missing-route-directory-pathname condition))))
+  (:documentation "Signalled when the directory of the route files does not exist."))
 
 (define-condition route-conflict-error (route-definition-error)
   ((conflicts :initarg :conflicts
@@ -192,28 +206,25 @@
         (error 'route-conflict-error
                :conflicts (sort conflicts #'string< :key #'car))))))
 
-(defun install-not-found-handler (app pkg)
+(defun resolve-not-found-handler (pkg)
   (let ((handler (find-exported-symbol "@NOT-FOUND" pkg)))
     (unless handler
       (error 'missing-not-found-handler :package pkg))
     (unless (fboundp handler)
       (error 'unbound-route-handler :package pkg :handler handler))
-    (defmethod ningle:not-found ((current-app (eql app)))
-      (declare (ignore current-app))
-      (setf (response-status ningle:*response*) 404)
-      (funcall handler))))
+    handler))
 
-(defun install-method-handlers (app uri pkg methods)
+(defun resolve-method-handlers (uri pkg methods)
   (when (null methods)
     (error 'missing-method-handlers :package pkg :uri uri))
-  (dolist (method methods)
-    (let ((handler (find-exported-symbol
-                    (cdr (assoc method *http-method-handler-names*))
-                    pkg)))
-      (unless (fboundp handler)
-        (error 'unbound-route-handler
-               :package pkg :uri uri :handler handler))
-      (setf (ningle:route app uri :method method) handler))))
+  (loop for method in methods
+        for handler = (find-exported-symbol
+                       (cdr (assoc method *http-method-handler-names*))
+                       pkg)
+        unless (fboundp handler)
+          do (error 'unbound-route-handler
+                    :package pkg :uri uri :handler handler)
+        collect (cons method handler)))
 
 (defun list-routes (&key system dir)
   "Return a plist for every route file under DIR (relative to ASDF SYSTEM's
@@ -234,16 +245,37 @@ source root). Each plist has :PATH, :URI, :PACKAGE, :KIND (:STATIC, :DYNAMIC,
                                        '(:not-found))
                                      (exported-http-methods pkg))))))
 
+(defun resolve-route (route)
+  (destructuring-bind (&key uri package kind methods &allow-other-keys) route
+    (cons uri
+          (if (eq kind :not-found)
+              (list (cons :not-found (resolve-not-found-handler package)))
+              (resolve-method-handlers uri package methods)))))
+
+(defun install-not-found-handler (app handler)
+  (defmethod ningle:not-found ((current-app (eql app)))
+    (declare (ignore current-app))
+    (setf (response-status ningle:*response*) 404)
+    (funcall handler)))
+
+(defun clear-routes (app)
+  (ningle:clear-routing-rules app)
+  (let ((method (find-method #'ningle:not-found '() `((eql ,app)) nil)))
+    (when method
+      (remove-method #'ningle:not-found method))))
+
 (defmethod set-routes ((app ningle:app) &key system dir)
-  "Install every route file under DIR (relative to ASDF SYSTEM's source root)
-onto APP. The package mapped to /not-found becomes APP's custom 404 handler.
-Signals a ROUTE-DEFINITION-ERROR on conflicts, missing handlers, or unbound
-handler symbols."
-  (dolist (route (list-routes :system system :dir dir))
-    (let ((pkg (getf route :package)))
-      (if (eq (getf route :kind) :not-found)
-          (install-not-found-handler app pkg)
-          (install-method-handlers app
-                                   (getf route :uri)
-                                   pkg
-                                   (getf route :methods))))))
+  "Make the route files under DIR (relative to ASDF SYSTEM's source root) the
+routes of APP. The package mapped to /not-found becomes APP's custom 404 handler.
+The routes and the custom 404 handler APP already has are removed.
+Signals a ROUTE-DEFINITION-ERROR on a missing DIR, conflicts, missing handlers,
+or unbound handler symbols. APP is left as it was when a route file does not
+load or is invalid."
+  (let ((routes (mapcar #'resolve-route (list-routes :system system :dir dir))))
+    (clear-routes app)
+    (loop for (uri . handlers) in routes
+          do (loop for (method . handler) in handlers
+                   do (if (eq method :not-found)
+                          (install-not-found-handler app handler)
+                          (setf (ningle:route app uri :method method)
+                                handler))))))
