@@ -381,9 +381,9 @@
   (testing "calls in the form share one session"
     (let ((sessions (call-recording-sessions
                      (lambda ()
-                       (with-shared-session ()
+                       (with-shared-session
                          (list-test-routes)
-                         (with-shared-session ()
+                         (with-shared-session
                            (list-test-routes))
                          (list-test-routes))))))
       (ok (= 1 (length sessions)))
@@ -392,11 +392,11 @@
     (ok (= 2 (length (call-recording-sessions
                       (lambda ()
                         (loop repeat 2
-                              do (with-shared-session ()
+                              do (with-shared-session
                                    (list-test-routes)))))))))
   (testing "other code in the form runs outside the session"
     (let ((asdf::*asdf-session* nil))
-      (with-shared-session ()
+      (with-shared-session
         (ok (null asdf::*asdf-session*))
         (list-test-routes)
         (ok (null asdf::*asdf-session*)))))
@@ -411,7 +411,7 @@
               (pushnew asdf::*asdf-session* sessions)
               (asdf:load-system system))
             (lambda ()
-              (with-shared-session ()
+              (with-shared-session
                 (list-test-routes))))
            (ok (equal sessions (list enclosing)))))))))
 
@@ -422,7 +422,7 @@
              (other (make-instance 'ningle:app))
              (asdf::*asdf-session* nil))
          (flet ((install ()
-                  (with-shared-session ()
+                  (with-shared-session
                     (set-routes other :system :ningle-fbr-test :dir "routes")
                     (set-routes app :system :ningle-fbr-test
                                     :dir "reload-routes")))
@@ -449,7 +449,7 @@
                     (error "It does not load"))
                   (asdf:load-system system))
                 (lambda ()
-                  (with-shared-session ()
+                  (with-shared-session
                     (ok (signals (list-test-routes)))
                     (ok (list-test-routes)))))
                (ok (= 2 (length sessions)))))))
@@ -531,6 +531,39 @@
       (uiop:delete-directory-tree *late-library-dir*
                                   :validate t :if-does-not-exist :ignore))))
 
+(deftest with-shared-session-retry-test
+  (ensure-directories-exist *reload-routes-dir*)
+  (unwind-protect
+       (testing "a route file fixed after the second call failed is loaded by a retry"
+         (let ((asdf::*asdf-session* nil)
+               (retries 0))
+           (with-open-file (s (merge-pathnames "retried.lisp"
+                                               *reload-routes-dir*)
+                              :direction :output
+                              :if-exists :supersede)
+             (format s "(in-package #:cl-user)~%"))
+           (with-shared-session
+             (list-test-routes)
+             (ok (equal (mapcar (lambda (route) (getf route :uri))
+                                (block routes
+                                  (handler-bind
+                                      ((error
+                                         (lambda (condition)
+                                           (let ((retry (find-restart
+                                                         'asdf/session::retry
+                                                         condition)))
+                                             (when (or (null retry)
+                                                       (< 1 (incf retries)))
+                                               (return-from routes nil))
+                                             (write-route-file "retried")
+                                             (invoke-restart retry)))))
+                                    (list-test-routes "reload-routes"))))
+                        '("/retried")))
+             (ok (= retries 1))
+             (ok (list-test-routes)))))
+    (asdf:clear-system "ningle-fbr-test/reload-routes/retried")
+    (uiop:delete-directory-tree *reload-routes-dir* :validate t)))
+
 (deftest with-shared-session-missing-library-test
   (let ((asdf:*central-registry* asdf:*central-registry*)
         (asdf::*asdf-session* nil)
@@ -549,7 +582,7 @@
               (push asdf::*asdf-session* sessions)
               (asdf:load-system system))
             (lambda ()
-              (with-shared-session ()
+              (with-shared-session
                 (ok (list-test-routes))
                 (ok (equal (mapcar (lambda (route) (getf route :uri))
                                    (list-test-routes "reload-routes"))

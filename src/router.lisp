@@ -251,7 +251,7 @@
   (let ((*shared-session* (or *shared-session* (list nil))))
     (funcall thunk)))
 
-(defmacro with-shared-session (() &body body)
+(defmacro with-shared-session (&body body)
   "Evaluate BODY with one ASDF session shared by all SET-ROUTES and LIST-ROUTES
 calls in it, so that the dependencies of the route files are checked only once.
 Without it each call uses a session of its own. Other code in BODY does not run
@@ -265,11 +265,13 @@ the form is evaluated."
             (null variable)
             (symbol-value variable))
         (call-with-asdf-session thunk)
-        (progv (list variable) (list (shiftf (first *shared-session*) nil))
-          (call-with-asdf-session
-           (lambda ()
-             (multiple-value-prog1 (funcall thunk)
-               (setf (first *shared-session*) (symbol-value variable)))))))))
+        (call-with-asdf-session
+         (lambda ()
+           (let ((session (shiftf (first *shared-session*) nil)))
+             (when session
+               (setf (symbol-value variable) session)))
+           (multiple-value-prog1 (funcall thunk)
+             (setf (first *shared-session*) (symbol-value variable))))))))
 
 (defun asdf-session-cache ()
   (let ((session (find-asdf-session-symbol '#:*asdf-session*))

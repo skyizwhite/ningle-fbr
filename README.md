@@ -167,7 +167,7 @@ only once, which makes reloading faster:
 
 ```lisp
 (defun install-routes ()
-  (with-shared-session ()
+  (with-shared-session
     (set-routes *api-app* :system :example :dir "api")
     (set-routes *page-app* :system :example :dir "pages")))
 ```
