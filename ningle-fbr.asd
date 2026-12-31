@@ -1,5 +1,5 @@
 (defsystem "ningle-fbr"
-  :version "1.0.2"
+  :version "1.0.3"
   :description "File-based router for Ningle"
   :long-description #.(uiop:read-file-string
                        (uiop:subpathname *load-pathname* "README.md"))
