@@ -5,4 +5,3 @@ ql alexandria
 ql trivial-system-loader
 
 git rove https://github.com/fukamachi/rove
-git dissect https://github.com/shinmera/dissect

@@ -1,7 +1,7 @@
 ("quicklisp" .
  (:class qlot/source/dist:source-dist
   :initargs (:distribution "https://beta.quicklisp.org/dist/quicklisp.txt" :%version :latest)
-  :version "2025-06-22"))
+  :version "2026-12-26"))
 ("ningle" .
  (:class qlot/source/ql:source-ql
   :initargs (:%version :latest)
@@ -9,7 +9,7 @@
 ("lack" .
  (:class qlot/source/ql:source-ql
   :initargs (:%version :latest)
-  :version "ql-2025-06-22"))
+  :version "ql-2026-11-29"))
 ("cl-ppcre" .
  (:class qlot/source/ql:source-ql
   :initargs (:%version :latest)
@@ -17,7 +17,7 @@
 ("alexandria" .
  (:class qlot/source/ql:source-ql
   :initargs (:%version :latest)
-  :version "ql-2024-10-12"))
+  :version "ql-2026-11-29"))
 ("trivial-system-loader" .
  (:class qlot/source/ql:source-ql
   :initargs (:%version :latest)
@@ -25,8 +25,4 @@
 ("rove" .
  (:class qlot/source/git:source-git
   :initargs (:remote-url "https://github.com/fukamachi/rove")
-  :version "git-1a4474901e7ab49e8184241dd88e74c95233195a"))
-("dissect" .
- (:class qlot/source/git:source-git
-  :initargs (:remote-url "https://github.com/shinmera/dissect")
-  :version "git-43b42a3a4d2264b78690a2e9ee1cc15538718ca6"))
+  :version "git-d467133d5b03684f70de83456b2154304f9d2a42"))
