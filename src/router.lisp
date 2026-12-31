@@ -16,6 +16,7 @@
            #:path-kind
            #:set-routes
            #:list-routes
+           #:with-shared-session
            #:route-definition-error
            #:route-conflict-error
            #:route-conflict-error-conflicts
@@ -240,6 +241,36 @@
     (progv (and session (list session)) '(nil)
       (funcall thunk))))
 
+(defvar *shared-session* nil)
+
+(defun forget-shared-session ()
+  (when *shared-session*
+    (setf (first *shared-session*) nil)))
+
+(defun call-with-shared-session (thunk)
+  (let ((*shared-session* (or *shared-session* (list nil))))
+    (funcall thunk)))
+
+(defmacro with-shared-session (() &body body)
+  "Evaluate BODY with one ASDF session shared by all SET-ROUTES and LIST-ROUTES
+calls in it, so that the dependencies of the route files are checked only once.
+Without it each call uses a session of its own. Other code in BODY does not run
+in the session. A file edited after it was checked is picked up the next time
+the form is evaluated."
+  `(call-with-shared-session (lambda () ,@body)))
+
+(defun call-with-route-session (thunk)
+  (let ((variable (find-asdf-session-symbol '#:*asdf-session*)))
+    (if (or (null *shared-session*)
+            (null variable)
+            (symbol-value variable))
+        (call-with-asdf-session thunk)
+        (progv (list variable) (list (shiftf (first *shared-session*) nil))
+          (call-with-asdf-session
+           (lambda ()
+             (multiple-value-prog1 (funcall thunk)
+               (setf (first *shared-session*) (symbol-value variable)))))))))
+
 (defun asdf-session-cache ()
   (let ((session (find-asdf-session-symbol '#:*asdf-session*))
         (session-cache (find-asdf-session-symbol '#:session-cache)))
@@ -277,9 +308,10 @@
              (load-system (first rest)))))
 
 (defun load-route-systems (systems)
-  (let ((rest (call-with-asdf-session
+  (let ((rest (call-with-route-session
                (lambda () (load-systems-until-stale systems)))))
     (when rest
+      (forget-shared-session)
       (call-outside-asdf-session
        (lambda ()
          (load-system (first rest))

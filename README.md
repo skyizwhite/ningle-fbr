@@ -159,6 +159,23 @@ detects, without installing anything onto an app. Each entry is a plist with
 Useful for printing a routes table at boot, generating docs, or sanity-checking
 what gets registered.
 
+### Several Apps
+
+Each `set-routes` call checks the dependencies of its route files again. When an
+app calls it several times, wrap the calls in `with-shared-session` to check them
+only once, which makes reloading faster:
+
+```lisp
+(defun install-routes ()
+  (ningle-fbr:with-shared-session ()
+    (set-routes *api-app* :system :example :dir "api")
+    (set-routes *page-app* :system :example :dir "pages")))
+```
+
+- An edit saved while the form is running may be picked up only the next time it
+  runs. Keep long-running code, such as a loop that watches files, outside the form.
+- When a call fails, the apps set by the calls before it keep their new routes.
+
 ### Route Conflict Detection
 
 Both `set-routes` and `list-routes` signal `ningle-fbr/router:route-conflict-error`
