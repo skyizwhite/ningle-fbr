@@ -3,5 +3,6 @@
   (:use #:cl
         #:ningle-fbr/router)
   (:export #:set-routes
-           #:list-routes))
+           #:list-routes
+           #:with-shared-session))
 (in-package :ningle-fbr)

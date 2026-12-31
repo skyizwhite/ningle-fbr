@@ -13,6 +13,7 @@
                 #:pathname->path
                 #:set-routes
                 #:list-routes
+                #:with-shared-session
                 #:route-conflict-error
                 #:route-conflict-error-conflicts
                 #:missing-route-directory
@@ -358,6 +359,102 @@
       (ok (every (lambda (session) (eq session (first sessions)))
                  sessions)))))
 
+(defun call-recording-sessions (thunk)
+  (let ((sessions '())
+        (asdf::*asdf-session* nil))
+    (call-with-load-system
+     (lambda (system)
+       (pushnew asdf::*asdf-session* sessions)
+       (asdf:load-system system))
+     thunk)
+    sessions))
+
+(defun list-test-routes (&optional (dir "routes"))
+  (list-routes :system :ningle-fbr-test :dir dir))
+
+(deftest with-shared-session-test
+  (testing "calls outside the form use a session each"
+    (ok (= 2 (length (call-recording-sessions
+                      (lambda ()
+                        (list-test-routes)
+                        (list-test-routes)))))))
+  (testing "calls in the form share one session"
+    (let ((sessions (call-recording-sessions
+                     (lambda ()
+                       (with-shared-session ()
+                         (list-test-routes)
+                         (with-shared-session ()
+                           (list-test-routes))
+                         (list-test-routes))))))
+      (ok (= 1 (length sessions)))
+      (ok (first sessions))))
+  (testing "each evaluation of the form uses a new session"
+    (ok (= 2 (length (call-recording-sessions
+                      (lambda ()
+                        (loop repeat 2
+                              do (with-shared-session ()
+                                   (list-test-routes)))))))))
+  (testing "other code in the form runs outside the session"
+    (let ((asdf::*asdf-session* nil))
+      (with-shared-session ()
+        (ok (null asdf::*asdf-session*))
+        (list-test-routes)
+        (ok (null asdf::*asdf-session*)))))
+  (testing "the session of an enclosing ASDF operation is used"
+    (let ((asdf::*asdf-session* nil)
+          (sessions '()))
+      (ningle-fbr/router::call-with-asdf-session
+       (lambda ()
+         (let ((enclosing asdf::*asdf-session*))
+           (call-with-load-system
+            (lambda (system)
+              (pushnew asdf::*asdf-session* sessions)
+              (asdf:load-system system))
+            (lambda ()
+              (with-shared-session ()
+                (list-test-routes))))
+           (ok (equal sessions (list enclosing)))))))))
+
+(deftest with-shared-session-reload-test
+  (ensure-directories-exist *reload-routes-dir*)
+  (unwind-protect
+       (let ((app (make-instance 'ningle:app))
+             (other (make-instance 'ningle:app))
+             (asdf::*asdf-session* nil))
+         (flet ((install ()
+                  (with-shared-session ()
+                    (set-routes other :system :ningle-fbr-test :dir "routes")
+                    (set-routes app :system :ningle-fbr-test
+                                    :dir "reload-routes")))
+                (greeting ()
+                  (testing-app (lack:builder app)
+                    (request "/greeting"))))
+           (testing "an edit made before the form is evaluated again is picked up"
+             (sleep 1.1)
+             (write-reload-route "before")
+             (install)
+             (ok (ningle:route other "/hello"))
+             (ok (string= (greeting) "before"))
+             (sleep 1.1)
+             (write-reload-route "after")
+             (install)
+             (ok (string= (greeting) "after")))
+           (testing "a session in which a route file failed is not used again"
+             (let ((sessions '())
+                   (fail t))
+               (call-with-load-system
+                (lambda (system)
+                  (pushnew asdf::*asdf-session* sessions)
+                  (when (shiftf fail nil)
+                    (error "It does not load"))
+                  (asdf:load-system system))
+                (lambda ()
+                  (with-shared-session ()
+                    (ok (signals (list-test-routes)))
+                    (ok (list-test-routes)))))
+               (ok (= 2 (length sessions)))))))
+    (uiop:delete-directory-tree *reload-routes-dir* :validate t)))
+
 (defvar *load-count* 0)
 
 (defparameter *late-library-dir*
@@ -427,6 +524,41 @@
                                                 :dir "reload-routes"))
                                        '("/late"))))
                    (ok (= *load-count* 1))))))))
+      (asdf:clear-system "ningle-fbr-late-library")
+      (asdf:clear-system "ningle-fbr-test/reload-routes/late")
+      (uiop:delete-directory-tree *reload-routes-dir*
+                                  :validate t :if-does-not-exist :ignore)
+      (uiop:delete-directory-tree *late-library-dir*
+                                  :validate t :if-does-not-exist :ignore))))
+
+(deftest with-shared-session-missing-library-test
+  (let ((asdf:*central-registry* asdf:*central-registry*)
+        (asdf::*asdf-session* nil)
+        (sessions '()))
+    (unwind-protect
+         (testing "a library installed during the second call is loaded"
+           (write-late-library-route)
+           (write-late-library)
+           (setf *load-count* 0)
+           (call-with-load-system
+            (lambda (system)
+              (when (search "/late" (string-downcase system))
+                (asdf:find-system "ningle-fbr-late-library" nil)
+                (pushnew *late-library-dir* asdf:*central-registry*
+                         :test #'equal))
+              (push asdf::*asdf-session* sessions)
+              (asdf:load-system system))
+            (lambda ()
+              (with-shared-session ()
+                (ok (list-test-routes))
+                (ok (equal (mapcar (lambda (route) (getf route :uri))
+                                   (list-test-routes "reload-routes"))
+                           '("/late")))
+                (ok (list-test-routes)))))
+           (ok (= *load-count* 1))
+           (ok (member nil sessions))
+           (ok (first sessions))
+           (ok (not (eq (first sessions) (first (last sessions))))))
       (asdf:clear-system "ningle-fbr-late-library")
       (asdf:clear-system "ningle-fbr-test/reload-routes/late")
       (uiop:delete-directory-tree *reload-routes-dir*
